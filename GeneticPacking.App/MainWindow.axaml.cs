@@ -7,8 +7,6 @@ using Avalonia.Threading;
 using GeneticPacking.Core;
 using System.Diagnostics;
 using System.Threading.Channels;
-using System.Net.Http.Json;
-using System.Text.Json;
 
 namespace GeneticPacking.App;
 
@@ -30,6 +28,8 @@ public partial class MainWindow : Window
     public MainWindow()
     {
         InitializeComponent();
+        Opened += async (_, _) => await WithStorage(async () =>
+            SavedNames.ItemsSource = await Task.Run(_store.Names));
         ScenarioText.Text = "Выберите тестовый набор или задайте свои количества. Все параметры редактируются вручную.";
     }
 
@@ -77,7 +77,8 @@ public partial class MainWindow : Window
     private void SetBusy(bool busy)
     {
         InputPanel.IsEnabled = !busy;
-        StartButton.IsEnabled = !busy;
+        StartButton.IsEnabled = LoadButton.IsEnabled = !busy && !_storageBusy;
+        SetPoint(_point);
         PopulationBox.IsEnabled = !busy && Scenario is null;
         GenerationsBox.IsEnabled = !busy && Scenario is null;
         StopButton.IsEnabled = busy;
@@ -86,7 +87,9 @@ public partial class MainWindow : Window
     private GeneticSolver Solver(Inputs input, bool parallel, int? generations = null) =>
         new(input.Counts, input.Population, generations ?? input.Generations, input.Mutation, parallel, input.Seed, false);
 
-    private async void Start_Click(object? sender, RoutedEventArgs e)
+    private void Start_Click(object? sender, RoutedEventArgs e) => RunSearch(null);
+
+    private async void RunSearch(Checkpoint? resume)
     {
         if (_cts is not null) return;
         CancellationTokenSource? source = null;
@@ -94,22 +97,36 @@ public partial class MainWindow : Window
         {
             var input = ReadInputs();
             int mode = ModeBox.SelectedIndex;
-            const int frameDelay = 1000;
+            int frameDelay = FrameDelayBox.SelectedIndex == 0 ? 1000 : 0;
             var serviceAddresses = (ServicesBox.Text ?? "").Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
             if (mode == 3 && (serviceAddresses.Length == 0 || serviceAddresses.Any(a => !Uri.TryCreate(a, UriKind.Absolute, out var u) || (u.Scheme != "http" && u.Scheme != "https"))))
                 throw new ArgumentException("Укажите HTTP-адреса сервисов, каждый с новой строки.");
+            if (resume != null)
+            {
+                var old = resume.Input;
+                if (mode != resume.Mode || !input.Counts.SequenceEqual(old.Counts) || input.Seed != old.Seed ||
+                    input.Population != old.Population || input.Mutation != old.Mutation ||
+                    mode == 3 && serviceAddresses.Length != resume.Islands.Length)
+                    throw new ArgumentException("Для продолжения оставьте параметры и число серверов прежними. Для нового расчёта нажмите «Запустить».");
+                if (input.Generations <= resume.Generation && !(mode == 2 && !resume.ParallelPhase && input.Generations == resume.Generation))
+                    throw new ArgumentException($"Задайте больше {resume.Generation} поколений для продолжения.");
+                if (mode == 3)
+                    resume = resume with { Islands = resume.Islands.Select((i, n) => i with { Address = serviceAddresses[n] }).ToArray() };
+            }
             source = new CancellationTokenSource();
             _cts = source;
             SetBusy(true);
             _history = new();
             _visibleFrames = 0;
-            _best = null;
+            SetPoint(resume);
+            StorageText.Text = "";
+            _best = resume?.Best;
             Draw(); DrawHistory();
             TimingText.Text = "";
             double? serialSeconds = null, parallelSeconds = null;
             if (mode == 3)
             {
-                await RunDistributed(input, serviceAddresses, source.Token);
+                await RunDistributed(input, serviceAddresses, frameDelay, source.Token, resume);
                 return;
             }
             if (mode == 2)
@@ -126,10 +143,12 @@ public partial class MainWindow : Window
                 TimingText.Text = $"Последовательно: {(serialSeconds.HasValue ? serialSeconds.Value.ToString("F3") + " с" : "—")}\n" +
                     $"Параллельно: {(parallelSeconds.HasValue ? parallelSeconds.Value.ToString("F3") + " с" : "—")}";
             }
-            foreach (bool parallel in mode == 2 ? new[] { false, true } : new[] { mode == 1 })
+            foreach (bool parallel in mode == 2 && resume?.ParallelPhase != true ? new[] { false, true } : new[] { mode != 0 })
             {
                 source.Token.ThrowIfCancellationRequested();
-                double seconds = await CalculateAndShow(input, parallel, frameDelay, source, elapsed =>
+                var start = resume?.ParallelPhase == parallel ? resume : null;
+                if (start?.Generation == input.Generations) continue;
+                double seconds = await CalculateAndShow(input, parallel, frameDelay, source, start, elapsed =>
                 {
                     if (parallel) parallelSeconds = elapsed; else serialSeconds = elapsed;
                     UpdateTiming();
@@ -147,87 +166,100 @@ public partial class MainWindow : Window
         }
     }
 
-    private async Task RunDistributed(Inputs input, string[] addresses, CancellationToken token)
+    private async Task RunDistributed(Inputs input, string[] addresses, int frameDelay, CancellationToken token, Checkpoint? resume)
     {
         _activeMode = "Распределённый";
         _plannedGenerations = checked(input.Generations * addresses.Length);
         _history = new(); _visibleFrames = 0;
-        int completed = 0;
-        var errors = new List<string>();
-        var frames = Channel.CreateUnbounded<(string Address, ProgressDto Progress)>(
-            new UnboundedChannelOptions { SingleReader = true });
-        using var client = new HttpClient(new SocketsHttpHandler { ConnectTimeout = TimeSpan.FromSeconds(10) }) { Timeout = Timeout.InfiniteTimeSpan };
-        async Task RunOne(string address, int index)
+        int completed = 0, migrations = 0;
+        string[] errors = [];
+        var request = new SolveRequest(input.Counts, input.Population, input.Generations, input.Mutation, input.Seed);
+        Checkpoint? latest = resume;
+        var frames = Channel.CreateUnbounded<(string Address, ProgressDto Progress, Checkpoint? Point)>();
+        using var client = new HttpClient(new SocketsHttpHandler { ConnectTimeout = TimeSpan.FromSeconds(10) })
+            { Timeout = Timeout.InfiniteTimeSpan };
+        void Received(PopulationState[] islands, ProgressDto[] batch)
         {
-            try
-            {
-                var request = new SolveRequest(input.Counts, input.Population, input.Generations, input.Mutation,
-                    (int)(((long)input.Seed + index) % (int.MaxValue + 1L)));
-                using var message = new HttpRequestMessage(HttpMethod.Post, address.TrimEnd('/') + "/solve") { Content = JsonContent.Create(request) };
-                using var response = await client.SendAsync(message, HttpCompletionOption.ResponseHeadersRead, token);
-                response.EnsureSuccessStatusCode();
-                using var reader = new StreamReader(await response.Content.ReadAsStreamAsync(token));
-                string? line;
-                int lastGeneration = 0;
-                while ((line = await reader.ReadLineAsync(token)) is not null)
-                {
-                    var progress = JsonSerializer.Deserialize<ProgressDto>(line) ?? throw new InvalidDataException("Пустой ответ сервиса.");
-                    lastGeneration = progress.Generation;
-                    await frames.Writer.WriteAsync((address, progress), token);
-                }
-                if (lastGeneration != input.Generations) throw new InvalidDataException("Соединение закрыто до завершения вычислений.");
-                completed++;
-            }
-            catch (OperationCanceledException) when (token.IsCancellationRequested) { }
-            catch (Exception ex) { errors.Add($"{address}: {ex.Message}"); }
+            var best = batch.Select(f => f.ToPacking()).MinBy(p => p.Area)!;
+            if (latest != null && latest.Best.Area <= best.Area) best = latest.Best;
+            latest = new Checkpoint(request, 3, true, batch[0].Generation, islands, best,
+                resume?.Interval ?? Math.Min(5, Math.Max(1, input.Generations / 2)));
+            for (int i = 0; i < batch.Length; i++)
+                frames.Writer.TryWrite((islands[i].Address!, batch[i] with { Parents = null },
+                    i == batch.Length - 1 ? latest : null));
         }
         async Task ReceiveAll()
         {
-            try { await Task.WhenAll(addresses.Select(RunOne)); }
+            try
+            {
+                (completed, errors) = await IslandSearch.Run(client, request, addresses, (_, _) => { }, token,
+                    resume: resume, synchronized: Received);
+            }
+            catch (OperationCanceledException) when (token.IsCancellationRequested) { }
             finally { frames.Writer.TryComplete(); }
         }
         Task receiving = ReceiveAll();
         try
         {
-            await foreach (var (address, progress) in frames.Reader.ReadAllAsync(token))
+            await foreach (var (address, progress, point) in frames.Reader.ReadAllAsync(token))
             {
+                if (point != null) SetPoint(point);
+                if (progress.Accepted != null) migrations++;
                 var packing = progress.ToPacking();
                 if (_best is null || packing.Area < _best.Area) _best = packing;
                 // The horizontal axis counts displayed frames, because services can
                 // report the same generation in a different order.
-                var frame = new GenerationSnapshot(_history.Count + 1, _best, _best, progress.MeanArea, null, TimeSpan.Zero);
+                var frame = new GenerationSnapshot((resume?.Generation ?? 0) * addresses.Length + _history.Count + 1, _best, _best, progress.MeanArea, null, TimeSpan.Zero);
                 _history.Add(frame); _visibleFrames = _history.Count;
                 Draw(); DrawHistory();
-                TimingText.Text = $"{address}: поколение {progress.Generation}/{input.Generations}; лучшая площадь: {_best.Area}";
-                await WaitForFrame(1000, token);
+                TimingText.Text = $"{address}: поколение {progress.Generation}/{input.Generations}; принято мигрантов: {migrations}";
+                await WaitForFrame(frameDelay, token);
             }
         }
         catch (OperationCanceledException) when (token.IsCancellationRequested) { }
         finally { await receiving; }
-        if (token.IsCancellationRequested) { TimingText.Text = "Остановлено. Последний показанный результат сохранён."; return; }
-        TimingText.Text = $"Завершено сервисов: {completed}/{addresses.Length}. Лучший результат: {(_best?.Area.ToString() ?? "нет")}" +
-            (errors.Count > 0 ? "\nОшибки:\n" + string.Join("\n", errors) : "");
+        if (token.IsCancellationRequested)
+        {
+            SetPoint(latest);
+            KeepBest(latest?.Best);
+            TimingText.Text = $"Остановлено. Принято мигрантов: {migrations}";
+            return;
+        }
+        TimingText.Text = $"Завершено сервисов: {completed}/{addresses.Length}. Принято мигрантов: {migrations}" +
+            (errors.Length > 0 ? "\nОшибки:\n" + string.Join("\n", errors) : "");
     }
 
     // The producer computes independently of the display delay, so timings
     // measure computation rather than animation. No epoch is dropped or skipped.
     private async Task<double> CalculateAndShow(Inputs input, bool parallel, int frameDelay, CancellationTokenSource source,
-        Action<double> measured)
+        Checkpoint? resume, Action<double> measured)
     {
         _activeMode = parallel ? "Параллельный" : "Последовательный";
         _plannedGenerations = input.Generations;
         _history = new();
         _visibleFrames = 0;
         DrawHistory();
-        var channel = Channel.CreateUnbounded<GenerationSnapshot>(new UnboundedChannelOptions
+        var request = new SolveRequest(input.Counts, input.Population, input.Generations, input.Mutation, input.Seed);
+        int mode = ModeBox.SelectedIndex;
+        int offset = resume?.Generation ?? 0;
+        var channel = Channel.CreateUnbounded<(GenerationSnapshot Frame, Checkpoint Point)>(new UnboundedChannelOptions
         { SingleReader = true, SingleWriter = true, AllowSynchronousContinuations = false });
+        Checkpoint? latest = resume;
+        Packing? computedBest = null;
         Task<double> computation = Task.Run(() =>
         {
             var watch = Stopwatch.StartNew();
             try
             {
-                Solver(input, parallel).RunDetailed(source.Token,
-                    frame => channel.Writer.TryWrite(frame));
+                int[][] orders = [];
+                computedBest = Solver(input, parallel, input.Generations - offset).RunDetailed(source.Token,
+                    frame =>
+                    {
+                        latest = new Checkpoint(request, mode, parallel, frame.Generation,
+                            [new PopulationState(0, null, orders)], frame.BestSoFar);
+                        channel.Writer.TryWrite((frame, latest));
+                    }, parents: resume?.Islands[0].Orders, export: ranked => orders = ranked,
+                    offset: offset, previousBest: resume?.Best);
                 return watch.Elapsed.TotalSeconds;
             }
             catch (Exception ex) { channel.Writer.TryComplete(ex); throw; }
@@ -236,11 +268,12 @@ public partial class MainWindow : Window
         bool timingShown = false;
         try
         {
-            await foreach (var frame in channel.Reader.ReadAllAsync(source.Token))
+            await foreach (var (frame, point) in channel.Reader.ReadAllAsync(source.Token))
             {
                 if (_closed) { source.Cancel(); source.Token.ThrowIfCancellationRequested(); }
                 _history.Add(frame);
                 _visibleFrames = _history.Count;
+                SetPoint(point);
                 ShowFrame(frame);
                 if (computation.IsCompletedSuccessfully && !timingShown)
                 {
@@ -258,6 +291,11 @@ public partial class MainWindow : Window
             // Always join the worker, including stop/close and rendering errors.
             if (!computation.IsCompleted) source.Cancel();
             await computation;
+            if (source.IsCancellationRequested && !_closed)
+            {
+                SetPoint(latest);
+                KeepBest(computedBest);
+            }
         }
     }
 
@@ -273,9 +311,16 @@ public partial class MainWindow : Window
         token.ThrowIfCancellationRequested();
     }
 
+    private void KeepBest(Packing? candidate)
+    {
+        if (_closed || candidate is null || (_best != null && _best.Area <= candidate.Area)) return;
+        _best = candidate;
+        Draw();
+    }
+
     private void ShowFrame(GenerationSnapshot frame)
     {
-        _best = frame.Best;
+        _best = frame.BestSoFar;
         Draw(); DrawHistory();
     }
 
@@ -347,6 +392,8 @@ public partial class MainWindow : Window
 
     private void Draw()
     {
+        AreaText.Text = _best is null ? "Лучшая площадь: —" :
+            $"Лучшая площадь: {_best.Area} ({_best.Width} × {_best.Height})";
         PackingCanvas.Children.Clear();
         if (_best is null || PackingCanvas.Bounds.Width < 60 || PackingCanvas.Bounds.Height < 60)
             return;

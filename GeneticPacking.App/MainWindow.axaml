@@ -6,6 +6,21 @@
         <ScrollViewer VerticalScrollBarVisibility="Auto">
         <StackPanel Spacing="12">
             <TextBlock Text="Параметры упаковки" FontSize="21"/>
+            <Border BorderBrush="#9CAFC6" BorderThickness="1" CornerRadius="6" Padding="10">
+                <StackPanel Spacing="6">
+                    <TextBlock Text="Сохранённые задачи" FontWeight="Bold"/>
+                    <ComboBox Name="SavedNames" PlaceholderText="Выберите задачу" HorizontalAlignment="Stretch"/>
+                    <StackPanel Orientation="Horizontal" Spacing="6">
+                        <Button Name="LoadButton" Content="Загрузить" Click="Load_Click"/>
+                        <Button Name="ResumeButton" Content="Продолжить" Click="Resume_Click" IsEnabled="False"/>
+                    </StackPanel>
+                    <Grid ColumnDefinitions="*,Auto" ColumnSpacing="6">
+                        <TextBox Name="SaveName" PlaceholderText="Имя задачи" MaxLength="100"/>
+                        <Button Grid.Column="1" Name="SaveButton" Content="Сохранить" Click="Save_Click" IsEnabled="False"/>
+                    </Grid>
+                    <TextBlock Name="StorageText" TextWrapping="Wrap" FontSize="12"/>
+                </StackPanel>
+            </Border>
             <StackPanel Name="InputPanel" Spacing="8">
                 <ComboBox Name="ScenarioBox" SelectedIndex="0" SelectionChanged="Scenario_Changed">
                     <ComboBoxItem Content="Свои параметры"/>
@@ -23,7 +38,11 @@
                 </ComboBox>
                 <TextBlock Text="Адреса сервисов (каждый с новой строки)"/>
                 <TextBox Name="ServicesBox" AcceptsReturn="True" MinHeight="65" Text="http://127.0.0.1:5000"/>
-                <TextBlock Text="Отрисовка: один кадр в секунду." TextWrapping="Wrap"/>
+                <TextBlock Text="Скорость отрисовки кадров"/>
+                <ComboBox Name="FrameDelayBox" SelectedIndex="0" HorizontalAlignment="Stretch">
+                    <ComboBoxItem Content="Задержка: 1 секунда"/>
+                    <ComboBoxItem Content="Без задержки"/>
+                </ComboBox>
                 <Grid ColumnDefinitions="*,140" RowDefinitions="Auto,Auto,Auto,Auto,Auto,Auto,Auto"
                       RowSpacing="5">
                     <TextBlock Grid.Row="0" Text="Количество 1×1" VerticalAlignment="Center"/>
@@ -66,7 +85,10 @@
             <Canvas Name="PackingCanvas" ClipToBounds="True" SizeChanged="Canvas_SizeChanged"/>
         </Border>
         <Canvas Grid.Row="1" Name="HistoryCanvas" Background="#F4F4F4" ClipToBounds="True" SizeChanged="History_SizeChanged"/>
-        <TextBlock Grid.Row="2" Text="График площади: красный — средняя площадь популяции, синий — лучший полученный результат. В распределённом режиме ось X показывает полученные кадры от всех сервисов." TextWrapping="Wrap"/>
+        <StackPanel Grid.Row="2" Spacing="4">
+            <TextBlock Name="AreaText" FontWeight="Bold" TextWrapping="Wrap"/>
+            <TextBlock Text="График площади: красный — средняя площадь популяции, синий — лучший полученный результат. В распределённом режиме ось X показывает полученные кадры от всех сервисов." TextWrapping="Wrap"/>
+        </StackPanel>
         </Grid>
     </Grid>
 </Window>

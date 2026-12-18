@@ -2,11 +2,12 @@ namespace GeneticPacking.Core;
 
 public class GeneticSolver
 {
-    private readonly List<Rect> _shapes = new();
+    private readonly List<Rect> _shapes;
     private readonly int _populationSize;
     private readonly int _generations;
     private readonly double _mutationRate;
-    private readonly Random _random;
+    private readonly int _seed;
+    private Random _random;
     private readonly bool _parallel;
     private readonly bool _stopAtOptimum;
 
@@ -30,13 +31,9 @@ public class GeneticSolver
         if (!double.IsFinite(mutationRate) || mutationRate < 0 || mutationRate > 1)
             throw new ArgumentException("Вероятность мутации должна быть от 0 до 1.");
 
-        int[] widths = { 1, 1, 2, 2, 1, 3, 3 };
-        int[] heights = { 1, 2, 1, 2, 3, 1, 3 };
-        for (int type = 0; type < 7; type++)
-            for (int i = 0; i < counts[type]; i++)
-                _shapes.Add(new Rect(_shapes.Count, widths[type], heights[type]));
-
-        _random = seed.HasValue ? new Random(seed.Value) : new Random();
+        _shapes = Shapes(counts);
+        _seed = seed ?? Random.Shared.Next();
+        _random = new Random(_seed);
         _parallel = parallel;
         _stopAtOptimum = stopAtOptimum;
         _populationSize = populationSize;
@@ -44,10 +41,24 @@ public class GeneticSolver
         _mutationRate = mutationRate;
     }
 
+    public static List<Rect> Shapes(int[] counts)
+    {
+        var shapes = new List<Rect>();
+        int[] widths = { 1, 1, 2, 2, 1, 3, 3 };
+        int[] heights = { 1, 2, 1, 2, 3, 1, 3 };
+        for (int type = 0; type < 7; type++)
+            for (int i = 0; i < counts[type]; i++)
+                shapes.Add(new Rect(shapes.Count, widths[type], heights[type]));
+
+        return shapes;
+    }
+
     public Packing Run(CancellationToken token, Action<int, Packing> report)
         => RunDetailed(token, frame => report(frame.Generation, frame.Best));
 
-    public Packing RunDetailed(CancellationToken token, Action<GenerationSnapshot> report, long? optimum = null)
+    public Packing RunDetailed(CancellationToken token, Action<GenerationSnapshot> report, long? optimum = null,
+        int[][]? parents = null, int[]? migrant = null, Action<int[][]>? export = null,
+        int offset = 0, Packing? previousBest = null)
     {
         var watch = System.Diagnostics.Stopwatch.StartNew();
         var row = new List<Rect>();
@@ -57,12 +68,18 @@ public class GeneticSolver
             row.Add(new Rect(shape.Id, shape.Width, shape.Height, x, 0));
             x += shape.Width;
         }
-        Packing best = new Packing(row);
+        Packing best = previousBest ?? new Packing(row);
         long totalArea = _shapes.Sum(r => (long)r.Width * r.Height);
         // Generation zero is a baseline, not an evaluated population.
 
         var population = new List<Individual>();
-        for (int i = 0; i < _populationSize; i++)
+        // Parents arrive ranked by area. Re-evaluate them locally before selection.
+        if (parents is not null)
+        {
+            population.AddRange(parents.Select(order => new Individual(order)));
+            if (migrant is not null) population[^1] = new Individual(migrant);
+        }
+        for (int i = population.Count; i < _populationSize; i++)
         {
             if (token.IsCancellationRequested)
                 return best;
@@ -75,7 +92,7 @@ public class GeneticSolver
             population.Add(new Individual(order));
         }
 
-        for (int generation = 1; generation <= _generations; generation++)
+        for (int generation = parents is null ? 1 : 0; generation <= _generations; generation++)
         {
             void Evaluate(Individual individual)
             {
@@ -96,18 +113,28 @@ public class GeneticSolver
                     best = individual.Result;
 
             bool complete = population.All(i => i.Result is not null);
-            if (complete)
+            if (complete && generation > 0)
             {
                 var generationBest = population.MinBy(i => i.Result!.Area)!.Result!;
                 double mean = population.Average(i => (double)i.Result!.Area);
-                report(new GenerationSnapshot(generation, generationBest, best, mean,
+                export?.Invoke(population.OrderBy(i => i.Result!.Area).Select(i => i.Order).ToArray());
+                report(new GenerationSnapshot(offset + generation, generationBest, best, mean,
                     optimum.HasValue ? 100.0 * (mean - optimum.Value) / optimum.Value : null, watch.Elapsed));
             }
             if (token.IsCancellationRequested || (_stopAtOptimum && best.Area == totalArea) || generation == _generations)
                 break;
 
-            population.Sort((a, b) => a.Result!.Area.CompareTo(b.Result!.Area));
+            // Stable ties and a generation-specific random stream make replay independent of restart.
+            population = population.OrderBy(i => i.Result!.Area).ToList();
+            _random = new Random(unchecked(_seed + (offset + generation) * 1000003));
             var next = new List<Individual> { population[0] };
+            // Keep the local elite and let the incoming chromosome breed immediately.
+            if (generation == 0 && migrant is not null)
+            {
+                var elite = population.First(i => i.Order != migrant);
+                next[0] = elite.Result!.Area <= population[0].Result!.Area ? elite : population[0];
+                next.Add(new Individual(Crossover(migrant, elite.Order)));
+            }
             while (next.Count < _populationSize)
             {
                 if (token.IsCancellationRequested)
